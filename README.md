@@ -147,7 +147,13 @@ Claude 구독 플랜의 5시간·주간 한도 사용률을 관찰 서버로 보
                      "seven_day": { "used_percentage": 13, "resets_at": 1794700800 } } }
   ```
 - **보내는 곳**: `POST {AGENT_OBSERVER_URL}/api/plan-usage/report`. 환경 변수는 hook과 같습니다(`AGENT_OBSERVER_URL`, `AGENT_OBSERVER_TOKEN`, `AGENT_OBSERVER_DISABLE`, `AGENT_OBSERVER_DEBUG`).
-- **보내는 간격**: 값이 바뀌었을 때만, 같은 PC에서 최대 1분에 1회. 값이 같으면 시간이 얼마나 지나도 다시 보내지 않습니다. 상태는 임시 폴더의 `dev-team-kit-observe/plan-usage.json`에 둡니다.
+- **보내는 간격**: 값이 바뀌었을 때만, 같은 PC에서 최대 1분에 1회 시도합니다. 상태는 임시 폴더의 `dev-team-kit-observe/plan-usage.json`에 둡니다.
+  - **서버가 받은 값만 "보낸 값"으로 기록합니다.** 서버가 2xx로 답했을 때만 `lastSent`를 남기고, 시도 시각은 `lastAttemptAt`에 따로 남깁니다.
+  - **실패하면 1분 뒤 같은 값을 다시 시도합니다.** 서버가 꺼져 있거나(연결 거부), 막 켜지는 중이라 5초 안에 답하지 않거나, 401·4xx·5xx로 답하면 기록이 남지 않으므로 다음 실행(1분 뒤부터)에서 다시 보냅니다. 서버를 Claude Code보다 늦게 켜도 켜진 뒤 첫 실행에서 반영됩니다.
+  - **서버가 이미 받은 값은 다시 보내지 않습니다.** 시간이 얼마나 지나도 같습니다. 그래서 서버 데이터를 지우면(`.data` 초기화, DB 교체) 사용률이 바뀔 때까지 서버는 값이 없습니다. 그럴 때는 `plan-usage.json`을 지우면 다음 작업 때 다시 보냅니다.
+  - 멈춘 동안(아래)에는 재시도도 하지 않습니다. 다음 작업 때 다시 시도합니다.
+  - 0.1.5 이전의 상태 파일(v1)은 그대로 읽습니다. 다음 시도 때 v2로 바뀝니다.
+- **토큰을 명령줄에 남기지 않음**: curl에는 설정을 stdin으로 넘깁니다(`curl … -K -`). 토큰과 본문이 프로세스 목록(`ps`)에 보이지 않습니다. hook(`observe.mjs`)도 같습니다.
 - **작업 중일 때만 동작**: 세션마다 받은 입력을 직전 실행과 비교합니다. 같으면 "멈춤"으로 보고, 기존 statusLine 명령을 실행하지 않고 직전 출력을 그대로 보여 주며 보내지도 않습니다. 입력이 바뀌면(응답이 오거나 모드가 바뀌는 등) 바로 재개합니다.
   - 비교에서 빼는 필드: `cost.total_duration_ms`(세션 경과 시간). Claude Code 2.1.322에서 한가한 동안 바뀌는 필드는 이것 하나였습니다. 나머지는 키를 정렬한 JSON 전체를 비교합니다.
   - 이유: `rate_limits`는 API 응답 때 갱신됩니다. 한가할 때 다시 읽어도 같은 옛 값이고, 다른 세션이 일해도 이 세션의 값은 바뀌지 않았습니다.
@@ -155,8 +161,49 @@ Claude 구독 플랜의 5시간·주간 한도 사용률을 관찰 서버로 보
 - **멈춘 동안 생기는 일**
   - 감싼 기존 statusLine의 출력이 갱신되지 않습니다. 시계, 경과 시간처럼 시간에 따라 바뀌는 내용은 멈춰 보이다가 다음 작업 때 갱신됩니다.
   - 한가한 동안 다른 PC나 claude.ai에서 쓴 사용량은 이 세션이 다음에 작업할 때까지 반영되지 않습니다.
-- **진단**: `AGENT_OBSERVER_DEBUG=1`이면 받은 입력 원문을 임시 폴더의 `dev-team-kit-observe/statusline-stdin-<세션 키>.log`에 덧붙입니다. 작업 폴더 경로가 들어 있으니 진단이 끝나면 지우세요. 평소에는 기록하지 않습니다.
+- **진단**: `AGENT_OBSERVER_DEBUG=1`이면 임시 폴더의 `dev-team-kit-observe/`에 두 가지를 남깁니다. 평소에는 기록하지 않습니다. 아래 "`/usage`와 값이 다를 때"를 보세요.
+  - `statusline-debug.log`: JSON 한 줄씩. 공유해도 되는 진단 기록입니다(`rate_limits`와 판정만, 입력 원문·작업 폴더·transcript 경로 없음. 권한 0600, 256KB를 넘으면 비우고 다시 시작).
+    - `{"t", "kind":"run", "paused", "rl":{"five_hour":{"p","r"}, "seven_day":{"p","r"}}}`: Claude Code가 스크립트를 부를 때마다(멈춘 실행도). `p`는 사용률, `r`은 초기화 시각(Unix 초)
+    - `{"t", "kind":"decision", "send", "reason"}`: 전송 판단. `reason`은 `first`(서버가 받은 값이 없음), `changed`, `unchanged`(서버가 받은 값과 같음), `interval`(마지막 시도 후 1분 안), `lock`(다른 세션이 시도 중), `no-windows`, `no-url`, `disabled`
+    - `{"t", "kind":"send", "status", "curlExit", "ms"}`: 전송 결과. `status`는 HTTP 상태, 응답이 없으면 0(`curlExit` 7은 연결 거부, 28은 시간 초과). curl이 없어 fetch로 보낸 경우 `curlExit`는 null
+  - `statusline-stdin-<세션 키>.log`: 받은 입력 원문입니다. 작업 폴더 경로가 들어 있으니 공유하지 말고 진단이 끝나면 지우세요.
 - **화면을 막지 않음**: 전송은 분리된 자식 프로세스가 하고, 상태 줄 출력은 전송을 기다리지 않습니다. 어떤 오류가 나도 exit 0입니다.
+
+### `/usage`와 값이 다를 때
+
+관찰 서버에 보이는 값은 Claude Code가 API 응답 때 상태 줄에 넘겨주는 `rate_limits`입니다. `/usage`는 그 순간 새로 조회하므로 두 값이 다를 수 있습니다. 어디서 늦어지는지 아래 순서로 가립니다.
+
+**준비**
+1. 프로젝트의 `.claude/settings.local.json`에 `"env": { "AGENT_OBSERVER_DEBUG": "1" }`을 넣습니다. 세션을 다시 시작하지 않아도 반영됩니다.
+2. 로그 위치:
+   - Windows PowerShell
+     ```powershell
+     $d = "$env:TEMP\dev-team-kit-observe"
+     Get-Content "$d\statusline-debug.log" -Tail 20
+     Get-Content "$d\plan-usage.json"
+     ```
+   - macOS·Linux
+     ```bash
+     d="${TMPDIR:-/tmp}/dev-team-kit-observe"; tail -n 20 "$d/statusline-debug.log"; cat "$d/plan-usage.json"
+     ```
+3. 서버 값은 관찰 화면의 플랜 사용량(마지막 측정 시각 포함)에서 봅니다.
+
+**측정** (같은 시각에 모아 3번 이상)
+1. 메시지를 하나 보내 응답이 끝나게 합니다.
+2. 바로 `/usage`를 실행해 값과 시각 `U`를 적습니다.
+3. `statusline-debug.log`의 마지막 `run` 줄의 `rl`과 시각 `S`를 적습니다.
+4. `plan-usage.json`의 `lastSent`·`lastSentAt`(`L`)과 서버 화면의 값(`V`)을 적습니다.
+5. 3분 동안 한가하게 두고 `run` 줄이 늘어나는지, `rl`이 바뀌는지 봅니다.
+
+**판정**
+| 관찰 | 뜻 |
+|---|---|
+| `S`가 `U`와 다르고, 다음 응답이 와야 `S`가 따라옴 | Claude Code가 응답 때만 값을 갱신합니다. kit 쪽 문제가 아닙니다 |
+| `S`는 `U`와 같은데 `L`이 다름 | 전송이 안 됐습니다. 그 사이 `decision`·`send` 줄을 봅니다: `interval`이면 1분 간격 때문(최대 1분 지연), `send`의 `status`가 0이거나 2xx가 아니면 전송 실패(1분 뒤 재시도) |
+| `L`은 같은데 `V`가 다름 | 서버 쪽입니다. 서버 로그와 수신 시각을 확인합니다 |
+| `V`가 `U`와 같음 | 지연 없음. 사용률이 소수라 반올림 차이일 수 있습니다 |
+
+임시 조치: 값이 오래 비어 있으면 `plan-usage.json`을 지우세요. 다음 작업 때 다시 보냅니다.
 
 ### 설치 시 동작
 

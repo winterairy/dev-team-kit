@@ -238,11 +238,31 @@ function computeSubagentUsage(input) {
 
 // ---------- send ----------
 
+/** Quote a value for a curl config file (backslash, double quote and control characters escaped). */
+export function curlConfigQuote(value) {
+  return '"' + String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t') + '"';
+}
+
+/**
+ * curl arguments and the config sent on its stdin. The token and the body travel only in the config,
+ * so they never appear in the process list (statusline.mjs uses the same approach).
+ */
+export function curlInvocation(url, token, body) {
+  const args = ['-sS', '-m', '5', '-o', '/dev/null', '-K', '-'];
+  const lines = [
+    `url = ${curlConfigQuote(url)}`,
+    'request = "POST"',
+    'header = "Content-Type: application/json"',
+  ];
+  if (token) lines.push(`header = ${curlConfigQuote(`Authorization: Bearer ${token}`)}`);
+  lines.push(`data-binary = ${curlConfigQuote(body)}`);
+  return { args, config: lines.join('\n') + '\n' };
+}
+
 function send(url, token, body) {
   return new Promise((resolve) => {
-    const args = ['-sS', '-m', '5', '-o', '/dev/null', '-X', 'POST', '-H', 'Content-Type: application/json'];
-    if (token) args.push('-H', `Authorization: Bearer ${token}`);
-    args.push('--data-binary', '@-', url);
+    const { args, config } = curlInvocation(url, token, body);
     let child;
     try {
       // curl follows HTTPS_PROXY, which cloud sessions require
@@ -252,7 +272,8 @@ function send(url, token, body) {
     }
     child.on('error', () => resolve(fetchFallback(url, token, body)));
     child.on('close', () => resolve());
-    child.stdin.end(body);
+    child.stdin.on('error', () => {});
+    child.stdin.end(config);
   });
 }
 

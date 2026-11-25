@@ -6,7 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readUsage, currentTotals, buildPayload, repoFromRemote, resolveTranscript } from '../kit/team/observe/observe.mjs';
+import { readUsage, currentTotals, buildPayload, repoFromRemote, resolveTranscript, curlInvocation } from '../kit/team/observe/observe.mjs';
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'kit/team/observe/observe.mjs');
 
@@ -111,4 +111,13 @@ test('script posts to the observer and always exits 0', async () => {
   assert.equal(await run({ AGENT_OBSERVER_URL: 'http://127.0.0.1:1', TMPDIR: dir }, { hook_event_name: 'Stop', session_id: 'x' }), 0);
   assert.equal(await run({ TMPDIR: dir }, { hook_event_name: 'Stop', session_id: 'x' }), 0);
   server.close();
+});
+
+test('SEC-04: the token and body are passed in the curl stdin config, not as arguments', () => {
+  const { args, config } = curlInvocation('http://h/api/events', 'tok"en', '{"project":"a\\\\b"}');
+  assert.deepEqual(args, ['-sS', '-m', '5', '-o', '/dev/null', '-K', '-']);
+  assert.ok(!args.join(' ').includes('tok'));
+  assert.match(config, /^header = "Authorization: Bearer tok\\"en"$/m);
+  assert.match(config, /^url = "http:\/\/h\/api\/events"$/m);
+  assert.ok(!curlInvocation('u', '', '{}').config.includes('Authorization'));
 });

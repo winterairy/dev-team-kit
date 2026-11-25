@@ -8,7 +8,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   extractRateLimits, decideSend, formatDefault, resolveWrapCommand, buildBody, runWrapped,
-  sessionKeyOf, inputFingerprint, pruneSessions,
+  sessionKeyOf, inputFingerprint, pruneSessions, decideSendReason, normalizeState, claimAttempt, recordSent,
+  curlInvocation, curlConfigQuote, nullDevice, send, fetchFallback, DEBUG_LOG,
 } from '../kit/team/observe/statusline.mjs';
 
 const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'kit/team/observe/statusline.mjs');
@@ -57,6 +58,32 @@ test('decideSend: first, 1-minute limit, change, no resend, clock going back', (
     'a window that disappeared is not a change');
   assert.equal(decideSend(st, { five_hour: w(43, 100) }, t0 - 5_000), true, 'clock went backwards → treat as long ago');
   assert.equal(decideSend(st, cur, t0 - 5_000), false, 'clock went backwards, same value → still not sent');
+});
+
+test('decideSendReason (v2): attempt interval separate from what the server accepted', () => {
+  const t0 = 1_000_000_000;
+  const prev = { five_hour: w(42, 100) };
+  const v2 = { v: 2, lastAttemptAt: t0, lastSent: prev, lastSentAt: t0 - 3600_000 };
+  assert.deepEqual(decideSendReason(v2, { five_hour: w(43, 100) }, t0 + 59_000), { send: false, reason: 'interval' });
+  assert.deepEqual(decideSendReason(v2, { five_hour: w(43, 100) }, t0 + 60_000), { send: true, reason: 'changed' });
+  assert.deepEqual(decideSendReason(v2, prev, t0 + 60_000), { send: false, reason: 'unchanged' });
+  // a failed attempt leaves no lastSent: the same value is tried again once the interval passed
+  const failed = { v: 2, lastAttemptAt: t0 };
+  assert.deepEqual(decideSendReason(failed, prev, t0 + 30_000), { send: false, reason: 'interval' });
+  assert.deepEqual(decideSendReason(failed, prev, t0 + 61_000), { send: true, reason: 'first' });
+  // an earlier failure after an accepted value: retry only if the value differs from the accepted one
+  assert.deepEqual(decideSendReason({ v: 2, lastAttemptAt: t0, lastSent: prev, lastSentAt: t0 - 600_000 }, { five_hour: w(44, 100) }, t0 + 61_000),
+    { send: true, reason: 'changed' });
+  assert.deepEqual(decideSendReason(null, prev, t0), { send: true, reason: 'first' });
+  assert.deepEqual(decideSendReason(null, {}, t0), { send: false, reason: 'no-windows' });
+});
+
+test('normalizeState reads v1 files: lastSentAt is the attempt time', () => {
+  assert.deepEqual(normalizeState({ v: 1, lastSentAt: 5, lastSent: { five_hour: w(1, 2) } }),
+    { lastAttemptAt: 5, lastSent: { five_hour: w(1, 2) }, lastSentAt: 5 });
+  assert.deepEqual(normalizeState({ v: 2, lastAttemptAt: 9 }), { lastAttemptAt: 9, lastSent: null, lastSentAt: null });
+  assert.equal(normalizeState(null), null);
+  assert.equal(normalizeState('x'), null);
 });
 
 test('formatDefault', () => {
@@ -115,21 +142,23 @@ function layout({ wrap } = {}) {
   return { dir, script: path.join(obs, 'statusline.mjs'), state: path.join(dir, 'tmp', 'dev-team-kit-observe', 'plan-usage.json') };
 }
 
-function receiver({ respond = true } = {}) {
+function receiver({ respond = true, status = 202, port = 0 } = {}) {
   const got = [];
   const sockets = new Set();
+  const ctl = { status };
   const server = http.createServer((req, res) => {
     let b = '';
     req.on('data', (d) => (b += d));
     req.on('end', () => {
-      got.push({ url: req.url, auth: req.headers.authorization, body: JSON.parse(b) });
-      if (respond) res.end('ok');
+      got.push({ url: req.url, auth: req.headers.authorization, body: JSON.parse(b), status: ctl.status });
+      if (respond) { res.statusCode = ctl.status; res.end('{"ok":true}'); }
     });
   });
   server.on('connection', (s) => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
-    got, url: `http://127.0.0.1:${server.address().port}`,
-    close: () => { for (const s of sockets) s.destroy(); server.close(); },
+  return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve({
+    got, url: `http://127.0.0.1:${server.address().port}`, port: server.address().port,
+    setStatus: (code) => { ctl.status = code; },
+    close: () => new Promise((r) => { for (const s of sockets) s.destroy(); server.close(() => r()); }),
   })));
 }
 
@@ -159,11 +188,16 @@ async function waitFor(fn, ms = 3000) {
   return fn();
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// move the last attempt (and the last accepted send) into the past, as if time had passed
 const backdate = (L, ms) => {
   const s = JSON.parse(fs.readFileSync(L.state, 'utf8'));
-  s.lastSentAt -= ms;
+  if (Number.isFinite(s.lastAttemptAt)) s.lastAttemptAt -= ms;
+  if (Number.isFinite(s.lastSentAt)) s.lastSentAt -= ms;
   fs.writeFileSync(L.state, JSON.stringify(s));
 };
+const readState = (L) => { try { return JSON.parse(fs.readFileSync(L.state, 'utf8')); } catch { return null; } };
+// the sender records lastSent after the 2xx arrives; wait for it before the next run
+const sentRecorded = (L, pct) => waitFor(() => readState(L)?.lastSent?.five_hour?.used_percentage === pct);
 
 test('sends once, respects 1-minute limit and change, never resends the same value; body has no stdin leftovers', async () => {
   const srv = await receiver();
@@ -174,6 +208,7 @@ test('sends once, respects 1-minute limit and change, never resends the same val
     assert.equal(r.code, 0);
     assert.equal(r.out, '5h 42% · 7d 13%\n');
     assert.ok(await waitFor(() => srv.got.length === 1));
+    assert.ok(await sentRecorded(L, 42), 'lastSent recorded after 202');
     const req = srv.got[0];
     assert.equal(req.url, '/api/plan-usage/report');
     assert.equal(req.auth, 'Bearer tok');
@@ -195,6 +230,7 @@ test('sends once, respects 1-minute limit and change, never resends the same val
     r = await run(L, stdinWith(changed), env); // changed after 1 min
     assert.ok(await waitFor(() => srv.got.length === 2));
     assert.equal(srv.got[1].body.rate_limits.five_hour.used_percentage, 50);
+    assert.ok(await sentRecorded(L, 50));
 
     backdate(L, 61_000);
     await run(L, stdinWith(changed), env); // same after 1 min
@@ -330,6 +366,7 @@ test('same stdin → paused: wrapped command not run, previous output, no send; 
     assert.equal(r.out, 'WRAPPED\n');
     assert.equal(count(counter), 1);
     assert.ok(await waitFor(() => srv.got.length === 1));
+    assert.ok(await sentRecorded(L, 42));
 
     // idle: identical stdin except the elapsed time field
     const idle = JSON.parse(first);
@@ -425,4 +462,232 @@ test('pruneSessions: removes files older than 24h, at most once an hour, keeps t
   assert.ok(fs.existsSync(stale2));
   pruneSessions(dir, 's-me', now + 3601_000);
   assert.ok(!fs.existsSync(stale2));
+});
+
+// ---------- delivery confirmation (LIVE-01) ----------
+
+test('curl: token and body go through the stdin config, never the argument list; null device per platform', () => {
+  const { args, config } = curlInvocation('http://h/api/plan-usage/report', 's3cr"et', '{"a":"b\\c"}', 'linux');
+  assert.ok(!args.join(' ').includes('s3cr'), 'token not in argv');
+  assert.ok(!args.join(' ').includes('"a"'), 'body not in argv');
+  assert.deepEqual(args.slice(-4), ['-w', '%{http_code}', '-K', '-']);
+  assert.ok(args.includes('/dev/null'));
+  assert.ok(curlInvocation('u', '', '{}', 'win32').args.includes('NUL'));
+  assert.equal(nullDevice('win32'), 'NUL');
+  assert.equal(nullDevice('darwin'), '/dev/null');
+  assert.match(config, /^header = "Authorization: Bearer s3cr\\"et"$/m);
+  assert.match(config, /^data-binary = "\{\\"a\\":\\"b\\\\c\\"\}"$/m);
+  assert.ok(!curlInvocation('u', '', '{}').config.includes('Authorization'), 'no header without a token');
+  assert.equal(curlConfigQuote('a\nb\t"\\'), '"a\\nb\\t\\"\\\\"');
+});
+
+test('send returns the HTTP status (curl), 0 when the server is down; the config round-trips exactly', async () => {
+  const srv = await receiver({ status: 202 });
+  try {
+    const body = JSON.stringify({ v: 1, x: 'a\\b "q"' });
+    assert.deepEqual(await send(srv.url + '/r', 'to"k', body), { status: 202, curlExit: 0 });
+    assert.equal(srv.got[0].auth, 'Bearer to"k');
+    assert.deepEqual(srv.got[0].body, JSON.parse(body));
+    srv.setStatus(500);
+    assert.equal((await send(srv.url + '/r', '', body)).status, 500);
+    srv.setStatus(401);
+    assert.equal((await send(srv.url + '/r', '', body)).status, 401);
+  } finally { await srv.close(); }
+  const down = await send(srv.url + '/r', '', '{}');
+  assert.equal(down.status, 0);
+  assert.notEqual(down.curlExit, 0);
+});
+
+test('fetchFallback (no curl) returns the status too', async () => {
+  const srv = await receiver({ status: 202 });
+  try {
+    assert.deepEqual(await fetchFallback(srv.url + '/r', 'tok', '{"v":1}'), { status: 202, curlExit: null });
+    assert.equal(srv.got[0].auth, 'Bearer tok');
+    srv.setStatus(503);
+    assert.equal((await fetchFallback(srv.url + '/r', '', '{}')).status, 503);
+  } finally { await srv.close(); }
+  assert.equal((await fetchFallback(srv.url + '/r', '', '{}')).status, 0);
+});
+
+test('sender without curl on PATH falls back to fetch and still records only on 2xx', async () => {
+  const srv = await receiver({ status: 202 });
+  const L = layout();
+  try {
+    await run(L, stdinWith(RL), { AGENT_OBSERVER_URL: srv.url, PATH: '' });
+    assert.ok(await waitFor(() => srv.got.length === 1));
+    assert.ok(await sentRecorded(L, 42));
+  } finally { await srv.close(); }
+});
+
+test('failed send records only the attempt; same value is retried after 1 min, not before; success stops retries', async () => {
+  const srv = await receiver({ status: 500 });
+  const L = layout();
+  const env = { AGENT_OBSERVER_URL: srv.url };
+  try {
+    await run(L, stdinWith(RL), env);
+    assert.ok(await waitFor(() => srv.got.length === 1));
+    await sleep(400);
+    let st = readState(L);
+    assert.equal(st.v, 2);
+    assert.ok(Number.isFinite(st.lastAttemptAt));
+    assert.equal(st.lastSent, undefined, '500 is not recorded as sent');
+
+    await run(L, stdinWith(RL), env); // same value right away: within the 1-minute attempt interval
+    await sleep(400);
+    assert.equal(srv.got.length, 1);
+
+    backdate(L, 61_000);
+    srv.setStatus(202);
+    await run(L, stdinWith(RL), env); // same value, 1 min later: retried
+    assert.ok(await waitFor(() => srv.got.length === 2));
+    assert.ok(await sentRecorded(L, 42));
+    st = readState(L);
+    assert.ok(Number.isFinite(st.lastSentAt));
+
+    backdate(L, 61_000);
+    await run(L, stdinWith(RL), env); // accepted now: the same value is not sent again
+    await sleep(500);
+    assert.equal(srv.got.length, 2);
+  } finally { await srv.close(); }
+});
+
+test('server started late: nothing listening → nothing recorded; once it is up the next run sends', async () => {
+  const probe = await receiver();
+  const port = probe.port;
+  await probe.close(); // port now closed: connection refused
+  const L = layout();
+  const env = { AGENT_OBSERVER_URL: `http://127.0.0.1:${port}`, AGENT_OBSERVER_DEBUG: '1' };
+  await run(L, stdinWith(RL), env);
+  assert.ok(await waitFor(() => fs.existsSync(path.join(L.dir, 'tmp', 'dev-team-kit-observe', DEBUG_LOG)) &&
+    fs.readFileSync(path.join(L.dir, 'tmp', 'dev-team-kit-observe', DEBUG_LOG), 'utf8').includes('"kind":"send"')));
+  assert.equal(readState(L).lastSent, undefined);
+
+  const srv = await receiver({ port });
+  try {
+    backdate(L, 61_000);
+    await run(L, stdinWith(RL), env);
+    assert.ok(await waitFor(() => srv.got.length === 1));
+    assert.ok(await sentRecorded(L, 42));
+  } finally { await srv.close(); }
+});
+
+test('v1 state file from 0.1.5 keeps working', async () => {
+  const srv = await receiver();
+  const L = layout();
+  const env = { AGENT_OBSERVER_URL: srv.url };
+  try {
+    fs.mkdirSync(path.dirname(L.state), { recursive: true });
+    fs.writeFileSync(L.state, JSON.stringify({ v: 1, lastSentAt: Date.now(), lastSent: RL }));
+    await run(L, stdinWith(RL), env); // same value as the v1 record
+    await run(L, stdinWith({ ...RL, five_hour: w(50, 1794398400) }), env); // changed, but within 1 min of the v1 time
+    await sleep(500);
+    assert.equal(srv.got.length, 0);
+    backdate(L, 61_000);
+    await run(L, stdinWith({ ...RL, five_hour: w(50, 1794398400) }), env);
+    assert.ok(await waitFor(() => srv.got.length === 1));
+    assert.ok(await sentRecorded(L, 50));
+    assert.equal(readState(L).v, 2);
+  } finally { await srv.close(); }
+});
+
+test('record race: the sender waits for the lock and keeps the attempt time; an attempt keeps lastSent', () => {
+  const dir = tmp();
+  const env = { TMPDIR: dir };
+  const base = path.join(dir, 'dev-team-kit-observe');
+  const state = path.join(base, 'plan-usage.json');
+  const lock = path.join(base, 'plan-usage.lock');
+  const t0 = 1_700_000_000_000;
+
+  assert.deepEqual(claimAttempt(RL, env, t0), { send: true, reason: 'first' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(state, 'utf8')), { v: 2, lastAttemptAt: t0 });
+
+  // another process holds the lock: the attempt is skipped, the record waits for the lock
+  fs.writeFileSync(lock, '');
+  assert.deepEqual(claimAttempt({ ...RL, five_hour: w(1, 1) }, env, t0 + 120_000), { send: false, reason: 'lock' });
+  const holder = spawn(process.execPath, ['-e', `setTimeout(() => require('fs').rmSync(${JSON.stringify(lock)}), 300)`]);
+  const startedAt = Date.now();
+  assert.equal(recordSent(RL, env, t0 + 1000), true, 'wrote under the lock once it was released');
+  assert.ok(Date.now() - startedAt >= 250, 'waited for the lock');
+  holder.kill();
+  assert.deepEqual(JSON.parse(fs.readFileSync(state, 'utf8')), { v: 2, lastAttemptAt: t0, lastSent: RL, lastSentAt: t0 + 1000 });
+  assert.ok(!fs.existsSync(lock));
+
+  // a later attempt rewrites lastAttemptAt only
+  const changed = { ...RL, five_hour: w(60, 1794398400) };
+  assert.deepEqual(claimAttempt(changed, env, t0 + 61_000), { send: true, reason: 'changed' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(state, 'utf8')), { v: 2, lastAttemptAt: t0 + 61_000, lastSent: RL, lastSentAt: t0 + 1000 });
+});
+
+test('paused runs do not retry; the retry happens on the next resumed run', posixOnly, async () => {
+  const srv = await receiver({ status: 500 });
+  const tmpd = tmp();
+  const { counter, cmd } = counterWrap(tmpd);
+  const L = layout({ wrap: cmd });
+  const env = { AGENT_OBSERVER_URL: srv.url };
+  try {
+    const first = stdinWith(RL);
+    await run(L, first, env);
+    assert.ok(await waitFor(() => srv.got.length === 1));
+    await sleep(300);
+    srv.setStatus(202);
+    backdate(L, 61_000);
+    const idle = JSON.parse(first);
+    idle.cost.total_duration_ms = 777777; // idle: only the elapsed time changes → paused
+    await run(L, JSON.stringify(idle), env);
+    await sleep(500);
+    assert.equal(srv.got.length, 1, 'no retry while paused');
+    assert.equal(count(counter), 1);
+    await run(L, stdinWith(RL), env); // work resumes (prompt_id changes): same rate_limits retried
+    assert.ok(await waitFor(() => srv.got.length === 2));
+    assert.ok(await sentRecorded(L, 42));
+  } finally { await srv.close(); }
+});
+
+test('DEBUG log: run (also when paused), decision with reason, send with status; no stdin text or paths; 0600', async () => {
+  const srv = await receiver({ status: 202 });
+  const L = layout();
+  const env = { AGENT_OBSERVER_URL: srv.url, AGENT_OBSERVER_DEBUG: '1' };
+  const log = path.join(L.dir, 'tmp', 'dev-team-kit-observe', DEBUG_LOG);
+  const lines = () => fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  try {
+    const input = stdinWith(RL);
+    await run(L, input, env);
+    assert.ok(await waitFor(() => fs.existsSync(log) && lines().some((l) => l.kind === 'send')));
+    await run(L, input, env); // identical stdin → paused, still logged
+    await run(L, stdinWith(RL), env); // resumed, within the interval
+    const ls = lines();
+    const runs = ls.filter((l) => l.kind === 'run');
+    assert.deepEqual(runs.map((l) => l.paused), [false, true, false]);
+    assert.deepEqual(runs[0].rl, { five_hour: { p: 42, r: 1794398400 }, seven_day: { p: 13, r: 1794700800 } });
+    assert.deepEqual(ls.filter((l) => l.kind === 'decision').map((l) => [l.send, l.reason]), [[true, 'first'], [false, 'interval']]);
+    const sent = ls.find((l) => l.kind === 'send');
+    assert.equal(sent.status, 202);
+    assert.equal(sent.curlExit, 0);
+    assert.ok(Number.isFinite(sent.ms));
+    for (const l of ls) assert.ok(typeof l.t === 'string');
+    const text = fs.readFileSync(log, 'utf8');
+    for (const leak of ['secret', 'sess-', 't.jsonl', 'claude-x', 'transcript', 'cwd', '/home/me']) assert.ok(!text.includes(leak), leak);
+    assert.equal(fs.statSync(log).mode & 0o777, 0o600);
+  } finally { await srv.close(); }
+});
+
+test('DEBUG log is off by default and reasons cover disabled and no-url', async () => {
+  const L = layout();
+  const log = path.join(L.dir, 'tmp', 'dev-team-kit-observe', DEBUG_LOG);
+  await run(L, stdinWith(RL), { AGENT_OBSERVER_DEBUG: '' });
+  assert.ok(!fs.existsSync(log));
+  await run(L, stdinWith(RL), { AGENT_OBSERVER_DEBUG: '1' });
+  await run(L, stdinWith(RL), { AGENT_OBSERVER_DEBUG: '1', AGENT_OBSERVER_URL: 'http://127.0.0.1:1', AGENT_OBSERVER_DISABLE: '1' });
+  const reasons = fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.kind === 'decision').map((l) => l.reason);
+  assert.deepEqual(reasons, ['no-url', 'disabled']);
+});
+
+test('DEBUG log is emptied when it grows past 256KB', async () => {
+  const L = layout();
+  const log = path.join(L.dir, 'tmp', 'dev-team-kit-observe', DEBUG_LOG);
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  fs.writeFileSync(log, 'x'.repeat(300 * 1024));
+  await run(L, stdinWith(RL), { AGENT_OBSERVER_DEBUG: '1' });
+  assert.ok(fs.statSync(log).size < 4096);
+  assert.ok(!fs.readFileSync(log, 'utf8').includes('xxx'));
 });
